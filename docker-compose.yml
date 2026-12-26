@@ -1,0 +1,84 @@
+name: system-report
+
+# Common settings for our Python services.
+x-app: &app
+  build: .
+  restart: unless-stopped
+  init: true  # passes the stop signal to Python, or "down" waits 10 s and kills it
+  depends_on:
+    db:
+      condition: service_healthy
+  # Hardening: no root, no extra privileges, read-only file system.
+  read_only: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: sysreport
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run python scripts/make_env.py first}
+      COLLECTOR_DB_PASSWORD: ${COLLECTOR_DB_PASSWORD:?missing in .env}
+      API_DB_PASSWORD: ${API_DB_PASSWORD:?missing in .env}
+      DETECTOR_DB_PASSWORD: ${DETECTOR_DB_PASSWORD:?missing in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
+    healthcheck:
+      # TCP on purpose: during first start Postgres listens only on a socket.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d sysreport"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    # No "ports": the database is reachable only inside the compose network.
+
+  collector:
+    <<: *app
+    command: ["python", "-m", "sysreport.collector"]
+    environment:
+      DATABASE_URL: postgresql://collector:${COLLECTOR_DB_PASSWORD}@db:5432/sysreport
+      COLLECT_INTERVAL_SECONDS: ${COLLECT_INTERVAL_SECONDS:-5}
+
+  api:
+    <<: *app
+    command: ["uvicorn", "sysreport.api:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      DATABASE_URL: postgresql://api:${API_DB_PASSWORD}@db:5432/sysreport
+      API_KEY: ${API_KEY:?missing in .env}
+    ports:
+      # Only this computer can open the API.
+      - "127.0.0.1:8000:8000"
+
+  detector:
+    <<: *app
+    command: ["python", "-m", "sysreport.detector"]
+    environment:
+      DATABASE_URL: postgresql://detector:${DETECTOR_DB_PASSWORD}@db:5432/sysreport
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_CHAT_ID: ${TELEGRAM_CHAT_ID:-}
+      MIN_TRAIN_SAMPLES: ${MIN_TRAIN_SAMPLES:-1500}
+      TRAIN_WINDOW_HOURS: ${TRAIN_WINDOW_HOURS:-24}
+      RETRAIN_HOURS: ${RETRAIN_HOURS:-6}
+      THRESHOLD_QUANTILE: ${THRESHOLD_QUANTILE:-0.005}
+      BAD_SAMPLES_IN_ROW: ${BAD_SAMPLES_IN_ROW:-3}
+      MAX_INCIDENT_HOURS: ${MAX_INCIDENT_HOURS:-1}
+      ALERT_COOLDOWN_SECONDS: ${ALERT_COOLDOWN_SECONDS:-300}
+      DISPLAY_TIMEZONE: ${DISPLAY_TIMEZONE:-Asia/Bishkek}
+
+  # Artificial load for the demo. Starts only when asked:
+  # docker compose --profile demo run --rm stress
+  stress:
+    profiles: [demo]
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM alpine:3.22
+        RUN apk add --no-cache stress-ng
+    command: ["stress-ng", "--cpu", "0", "--vm", "1", "--vm-bytes", "1G", "--timeout", "90s"]
+
+volumes:
+  pgdata:

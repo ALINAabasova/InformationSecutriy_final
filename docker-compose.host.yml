@@ -1,0 +1,10 @@
+# Extra file for collecting metrics of the laptop itself, not of the Docker VM.
+# docker compose -f docker-compose.yml -f docker-compose.host.yml up -d --build
+# Then run on the laptop: python scripts/run_host_collector.py
+services:
+  db:
+    ports:
+      - "127.0.0.1:5433:5432"
+  collector:
+    # The container collector is switched off, or both would write to one table.
+    profiles: [container-collector]
